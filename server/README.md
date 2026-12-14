@@ -41,14 +41,33 @@ Ne les mets jamais dans le dépôt Git.
 
 ## 3. Déployer dans Dokploy
 
-Pousse d'abord ce dépôt sur ton hébergeur Git (celui que Dokploy connaît déjà).
+Le dépôt est sur GitHub : `git@github.com:Ziroles/now-playing.git`, branche `main`.
+
+### 3a. Relier GitHub à Dokploy (une seule fois, pour tous tes projets)
+
+Si tes autres apps se déploient déjà depuis GitHub, c'est fait : passe à 3b et vérifie seulement que l'app
+GitHub de Dokploy a accès au dépôt `now-playing` (sur GitHub : *Settings → Applications → Installed GitHub Apps*
+→ ton app Dokploy → *Configure* → *Repository access*).
+
+Sinon, dans Dokploy :
+1. Menu **Git** → **Github** → **Create Github App** (nom unique, par ex. `dokploy-grdr`) → **Create Github App**.
+2. Tu reviens dans **Git** : **Install** → choisis *Only select repositories* → `now-playing` → **Install & Authorize**.
+
+Une app GitHub vaut mieux qu'une clé SSH : GitHub prévient Dokploy à chaque push, sans webhook à configurer.
+
+### 3b. Créer le service
 
 1. Dans ton projet Dokploy : **Create Service → Compose**.
    - *Compose Type* : **Docker Compose** (pas *Stack* : le mode Stack ne sait pas construire l'image).
 2. Onglet **General** :
-   - *Provider* : ton hébergeur Git, le dépôt, la branche (`main`) ;
+   - *Provider* : **Github**, ton app GitHub, le dépôt `now-playing`, la branche `main` ;
    - *Compose Path* : `./server/docker-compose.yml` ;
+   - *Watch Paths* : `server/**` (seuls les changements du serveur redéploient ; un commit du firmware, non) ;
+   - **Auto Deploy** activé ;
    - **Save**.
+
+Ensuite, chaque `git push` sur `main` qui touche `server/` reconstruit et redéploie l'app tout seul.
+Le suivi est dans l'onglet **Deployments**.
 3. Onglet **Environment** : colle, avec tes valeurs :
 
    ```
@@ -66,7 +85,7 @@ Pousse d'abord ce dépôt sur ton hébergeur Git (celui que Dokploy connaît dé
    - *Container Port* : `8000` ;
    - *HTTPS* et *Certificate* : **les mêmes réglages que tes autres apps** derrière le tunnel Cloudflare
      (en général HTTPS désactivé, Cloudflare s'occupe du certificat).
-5. **Deploy**, puis regarde l'onglet **Logs** : tu dois voir `Uvicorn running on http://0.0.0.0:8000`.
+5. **Deploy** (le premier déploiement est manuel), puis regarde l'onglet **Logs** : tu dois voir `Uvicorn running on http://0.0.0.0:8000`.
 
 Le compose n'ouvre aucun port sur le VPS : Traefik (Dokploy) joint le conteneur par le réseau `dokploy-network`.
 Le refresh token Spotify est gardé dans le volume `music-data`.
