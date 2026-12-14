@@ -66,6 +66,7 @@ def test_forged_ips_hit_the_global_limit(fresh):
     other = {"CF-Connecting-IP": "9.9.9.9"}
     assert fresh.get("/now-playing", headers={**other, "Authorization": "Bearer nope"}).status_code == 429
     assert fresh.get("/now-playing", headers={**other, **KEY}).status_code == 200  # the display is never locked out
+    assert fresh.get("/login", headers={**other, **ADMIN}, follow_redirects=False).status_code == 429  # admin: fail closed
 
 
 def test_tracked_ip_tables_are_capped(fresh):
