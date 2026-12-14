@@ -1,5 +1,4 @@
 #include "apple.h"
-#include <ArduinoJson.h>
 #include <NimBLEDevice.h>
 #include <mutex>
 #include "net.h"
@@ -12,7 +11,7 @@ enum : uint8_t { ENTITY_PLAYER = 0, ENTITY_TRACK = 2 };
 enum : uint8_t { PLAYER_PLAYBACK_INFO = 1 };
 enum : uint8_t { TRACK_ARTIST = 0, TRACK_ALBUM = 1, TRACK_TITLE = 2, TRACK_DURATION = 3 };
 static constexpr uint32_t RETRY_MS = 2000;
-static constexpr uint32_t SETTLE_MS = 500;  // AMS sends title, artist... one by one: wait for the burst to end
+static constexpr uint32_t SETTLE_MS = 250;  // AMS sends title, artist... one by one: wait for the burst to end
 
 static NimBLEServer *server;
 static volatile uint16_t conn = BLE_HS_CONN_HANDLE_NONE;
@@ -27,7 +26,7 @@ static volatile uint32_t changedAt;
 
 // Loop side.
 static Track shown;
-static String lookedUp, foundCover;  // "artist\ntitle" last looked up on the server, and its cover id
+static String lookedUp;  // "artist\ntitle" whose cover was last looked up on the server
 
 // Notification: [entity, attribute, flags, UTF-8 value...].
 // shortcut: values cut at the MTU (flag bit 0) are shown truncated; read them through Entity Attribute if it matters.
@@ -86,14 +85,9 @@ static bool subscribe() {
   return update->writeValue(trackAttrs, sizeof trackAttrs, true) && update->writeValue(player, sizeof player, true);
 }
 
-// AMS sends no artwork: the server finds the cover on Spotify from the artist and title.
-static String lookupCover(const Track &t) {
-  String body;
-  int code = netGet("/cover-search?artist=" + netQuery(t.artist) + "&title=" + netQuery(t.title), body);
-  Serial.printf("cover search: %d, free heap %u\n", code, ESP.getFreeHeap());
-  JsonDocument doc;
-  if (code != 200 || deserializeJson(doc, body)) return "";
-  return doc["cover_id"] | "";
+// AMS sends no artwork: the server finds the cover on Spotify from the artist and title (cached under that key).
+static const Cover *coverFor(const Track &t, const String &key) {
+  return netCover(key, "/cover-search.jpg?artist=" + netQuery(t.artist) + "&title=" + netQuery(t.title), "");
 }
 
 void appleBegin() {
@@ -142,15 +136,14 @@ void appleLoop() {
   }
   if (shown.title.isEmpty()) { uiShowStatus(Status::Idle); return; }
   String key = shown.artist + "\n" + shown.title;
-  if (fresh) {
-    shown.coverId = key == lookedUp ? foundCover : "";
-    if (uiShowTrack(shown) && shown.coverId.length())
-      if (const Cover *c = netCover(shown.coverId, "")) uiShowCover(c->jpeg, c->len);
-  }
+  // The placeholder is drawn first; the cover, once known, is drawn over it.
+  if (fresh && uiShowTrack(shown) && key == lookedUp)
+    if (const Cover *c = coverFor(shown, key)) uiShowCover(c->jpeg, c->len);
   if (key != lookedUp && netConnected() && millis() - changedAt > SETTLE_MS) {
     lookedUp = key;
-    foundCover = lookupCover(shown);
-    if (foundCover.length()) appleRefresh();  // show it again, now with the cover
+    const Cover *c = coverFor(shown, key);
+    Serial.printf("cover search: %s, free heap %u\n", c ? "found" : "none", ESP.getFreeHeap());
+    if (c) uiShowCover(c->jpeg, c->len);
   }
 }
 

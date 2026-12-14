@@ -31,10 +31,12 @@ static uint32_t remainingMs(const Track &t) {
   return pos >= t.durationMs ? 0 : t.durationMs - pos;
 }
 
+static String coverPath(const String &id) { return "/cover/" + id + ".jpg"; }
+
 static void show(const Track &t) {
   current = t;
   if (!uiShowTrack(t) || t.coverId.isEmpty()) return;
-  if (const Cover *c = netCover(t.coverId, upcoming.coverId)) uiShowCover(c->jpeg, c->len);
+  if (const Cover *c = netCover(t.coverId, coverPath(t.coverId), upcoming.coverId)) uiShowCover(c->jpeg, c->len);
 }
 
 static Track readTrack(JsonVariantConst j) {
@@ -66,7 +68,7 @@ static void poll() {
   switchedAt = 0;
   upcoming = doc["next"].isNull() ? Track() : readTrack(doc["next"]);
   show(t);
-  if (upcoming.coverId.length() && remainingMs(t) < PREFETCH_MS) netCover(upcoming.coverId, t.coverId);
+  if (upcoming.coverId.length() && remainingMs(t) < PREFETCH_MS) netCover(upcoming.coverId, coverPath(upcoming.coverId), t.coverId);
 }
 
 void spotifyBegin() {

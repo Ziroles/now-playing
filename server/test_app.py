@@ -148,8 +148,9 @@ def test_login_flow_checks_password_and_state(fresh):
 
 
 def test_cover_search(fresh):
-    assert fresh.get("/cover-search", params={"artist": "Kino", "title": "Gruppa krovi"}).status_code == 401
-    assert fresh.get("/cover-search", params={"artist": "Kino", "title": "x"}, headers=KEY).json() == {"cover_id": ""}  # not connected
+    params = {"artist": "Кино", "title": "Группа крови"}
+    assert fresh.get("/cover-search.jpg", params=params).status_code == 401
+    assert fresh.get("/cover-search.jpg", params=params, headers=KEY).status_code == 404  # not connected to Spotify
     connect()
     queries = []
 
@@ -159,8 +160,11 @@ def test_cover_search(fresh):
                                                "album": {"name": "a", "images": [{"url": f"https://i.scdn.co/image/{COVER}"}]}}]
         return httpx.Response(200, json={"tracks": {"items": items}})
 
+    jpeg = io.BytesIO()
+    Image.new("RGB", (300, 300), "blue").save(jpeg, "JPEG")
+    spotify[f"/image/{COVER}"] = httpx.Response(200, content=jpeg.getvalue())
     server.http = httpx.Client(transport=httpx.MockTransport(
         lambda req: search(req) if req.url.path == "/v1/search" else fake_spotify(req)))
-    r = fresh.get("/cover-search", params={"artist": "Кино", "title": "Группа крови"}, headers=KEY)
-    assert r.json() == {"cover_id": COVER}
+    r = fresh.get("/cover-search.jpg", params=params, headers=KEY)
+    assert r.status_code == 200 and Image.open(io.BytesIO(r.content)).size == (server.COVER_SIZE, server.COVER_SIZE)
     assert queries == ['track:"Группа крови" artist:"Кино"', "Группа крови Кино"]  # exact first, then loose

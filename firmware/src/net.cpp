@@ -35,11 +35,11 @@ int netGet(const String &path, String &body) {
   return code;
 }
 
-const Cover *netCover(const String &id, const String &keep) {
+const Cover *netCover(const String &key, const String &path, const String &keep) {
   for (Cover &c : covers)
-    if (c.id == id) return &c;
+    if (c.id == key) return &c;
   Cover &slot = covers[0].id == keep ? covers[1] : covers[0];
-  int code = get("/cover/" + id + ".jpg");
+  int code = get(path);
   int len = http.getSize();
   if (code != 200 || len <= 0 || len > 60000) {
     http.end();
@@ -51,7 +51,7 @@ const Cover *netCover(const String &id, const String &keep) {
   http.end();
   if (!ok) { free(buf); return nullptr; }
   free(slot.jpeg);
-  slot.id = id;
+  slot.id = key;
   slot.jpeg = buf;
   slot.len = len;
   return &slot;

@@ -3,7 +3,7 @@
 Routes:
   GET /now-playing        compact JSON for the display (Bearer API key)
   GET /cover/{id}.jpg     album art resized for the display, baseline JPEG (Bearer API key)
-  GET /cover-search       cover id for an artist and title, for Apple Music mode (Bearer API key)
+  GET /cover-search.jpg   cover for an artist and title, for Apple Music mode (Bearer API key)
   GET /login, /callback   Spotify OAuth, protected by the admin password (HTTP Basic)
 Anything else answers 404.
 """
@@ -268,20 +268,22 @@ def search_cover(artist: str, title: str) -> str:
     return ""
 
 
-@app.get("/cover-search")
+@app.get("/cover-search.jpg")
 def cover_search(request: Request, artist: str = "", title: str = ""):
+    """Search and image in one request: each round trip from the display costs a few hundred ms."""
     require_api_key(request)
     if not title or len(artist) > 200 or len(title) > 200:
         raise HTTPException(404)
     try:
         cover_id = search_cover(artist.strip(), title.strip())
+        data = resized_cover(cover_id) if cover_id else b""
     except ReauthNeeded:
-        cover_id = ""
+        data = b""
     except (httpx.HTTPError, KeyError, ValueError):
         raise HTTPException(502, "Spotify search failed")
-    if cover_id:
-        threading.Thread(target=warm_cover, args=(cover_id,), daemon=True).start()
-    return JSONResponse({"cover_id": cover_id}, headers={"Cache-Control": "no-store"})
+    if not data:
+        raise HTTPException(404, "No cover found")
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/cover/{cover_id}.jpg")

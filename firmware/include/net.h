@@ -11,6 +11,7 @@ struct Cover {
 void netBegin();
 bool netConnected();
 int netGet(const String &path, String &body);  // HTTP status, negative on connection errors; body set on 200
-// Cover JPEG from the server, cached in two slots: downloaded if needed into the slot not holding `keep`.
-const Cover *netCover(const String &id, const String &keep);
+// Cover JPEG from the server, cached in two slots by `key`: downloaded from `path` if needed, into the slot
+// not holding `keep`. Null if the server has none.
+const Cover *netCover(const String &key, const String &path, const String &keep);
 String netQuery(const String &value);  // percent-encodes a query string value
