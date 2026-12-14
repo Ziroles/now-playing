@@ -4,3 +4,4 @@ firmware/include/secrets.h
 __pycache__/
 .env
 .venv/
+/*.md
