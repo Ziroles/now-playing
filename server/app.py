@@ -1,0 +1,255 @@
+"""Now Playing server: reads the user's Spotify playback for the ESP32 display.
+
+Routes:
+  GET /now-playing        compact JSON for the display (Bearer API key)
+  GET /cover/{id}.jpg     album art resized for the display, baseline JPEG (Bearer API key)
+  GET /login, /callback   Spotify OAuth, protected by the admin password (HTTP Basic)
+Anything else answers 404.
+"""
+import base64
+import hmac
+import io
+import json
+import os
+import re
+import secrets
+import time
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlencode
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from PIL import Image
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+CLIENT_ID = os.environ["SPOTIFY_CLIENT_ID"]
+CLIENT_SECRET = os.environ["SPOTIFY_CLIENT_SECRET"]
+API_KEY = os.environ["API_KEY"]
+ADMIN_PASSWORD = os.environ["ADMIN_PASSWORD"]
+PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://music.grdr.fr").rstrip("/")
+DATA_DIR = Path(os.environ.get("DATA_DIR", "/data"))
+
+REDIRECT_URI = f"{PUBLIC_URL}/callback"
+SCOPES = "user-read-currently-playing user-read-playback-state"
+TOKEN_FILE = DATA_DIR / "spotify_token.json"
+COVER_SIZE = 136  # pixels, matches COVER in firmware/src/ui.cpp
+CACHE_SECONDS = 2.5
+MAX_FAILURES, FAILURE_WINDOW, BLOCK_SECONDS = 10, 15 * 60, 15 * 60
+COVER_ID = re.compile(r"[0-9a-f]{40}")  # Spotify image ids, as in https://i.scdn.co/image/<id>
+
+assert len(API_KEY) >= 32, "API_KEY must be long and random (see README)"
+assert len(ADMIN_PASSWORD) >= 16, "ADMIN_PASSWORD must be at least 16 characters (see README)"
+
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+http = httpx.Client(timeout=10)
+
+
+# ---------- brute-force protection ----------
+
+# shortcut: in memory, reset on restart and never pruned; move to a TTL store if many IPs ever show up.
+failures: dict[str, list[float]] = {}  # client IP -> times of recent auth failures
+blocked_until: dict[str, float] = {}
+
+
+def client_ip(request: Request) -> str:
+    # Every request arrives through the Cloudflare tunnel, which sets the real client IP here.
+    return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
+
+
+def check_not_blocked(ip: str) -> None:
+    if blocked_until.get(ip, 0) > time.time():
+        raise HTTPException(429, "Too many failed attempts, try again later")
+
+
+def record_failure(ip: str) -> None:
+    now = time.time()
+    recent = [t for t in failures.get(ip, []) if now - t < FAILURE_WINDOW] + [now]
+    failures[ip] = recent
+    if len(recent) >= MAX_FAILURES:
+        blocked_until[ip] = now + BLOCK_SECONDS
+        failures.pop(ip)
+
+
+def same(a: str, b: str) -> bool:
+    return hmac.compare_digest(a.encode(), b.encode())
+
+
+def require_api_key(request: Request) -> None:
+    ip = client_ip(request)
+    check_not_blocked(ip)
+    scheme, _, key = request.headers.get("authorization", "").partition(" ")
+    if scheme.lower() != "bearer" or not same(key, API_KEY):
+        record_failure(ip)
+        raise HTTPException(401, "Invalid API key")
+
+
+def require_admin(request: Request) -> None:
+    ip = client_ip(request)
+    check_not_blocked(ip)
+    scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
+    try:
+        _, _, password = base64.b64decode(encoded).decode().partition(":")
+    except ValueError:
+        password = ""
+    if scheme.lower() != "basic" or not same(password, ADMIN_PASSWORD):
+        if scheme:  # a browser's first request carries no credentials: not a failure yet
+            record_failure(ip)
+        raise HTTPException(401, "Admin password required", {"WWW-Authenticate": 'Basic realm="now-playing"'})
+
+
+# ---------- Spotify tokens ----------
+
+class ReauthNeeded(Exception):
+    pass
+
+
+access_token = {"value": "", "expires": 0.0}
+
+
+def spotify_token_request(data: dict) -> dict:
+    r = http.post("https://accounts.spotify.com/api/token", data=data, auth=(CLIENT_ID, CLIENT_SECRET))
+    if r.status_code == 400:  # invalid_grant: refresh token revoked or expired
+        raise ReauthNeeded()
+    r.raise_for_status()
+    return r.json()
+
+
+def save_tokens(tokens: dict) -> None:
+    access_token.update(value=tokens["access_token"], expires=time.time() + tokens["expires_in"] - 60)
+    if "refresh_token" in tokens:  # Spotify sometimes rotates it
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = TOKEN_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"refresh_token": tokens["refresh_token"], "saved_at": int(time.time())}))
+        tmp.replace(TOKEN_FILE)  # atomic: a crash never leaves a half-written token
+
+
+def get_access_token() -> str:
+    if access_token["value"] and access_token["expires"] > time.time():
+        return access_token["value"]
+    if not TOKEN_FILE.exists():
+        raise ReauthNeeded()
+    refresh = json.loads(TOKEN_FILE.read_text())["refresh_token"]
+    save_tokens(spotify_token_request({"grant_type": "refresh_token", "refresh_token": refresh}))
+    return access_token["value"]
+
+
+# ---------- display API ----------
+
+cache = {"at": 0.0, "body": {}}
+
+
+def read_playback() -> dict:
+    try:
+        token = get_access_token()
+    except ReauthNeeded:
+        return {"state": "reauth", "source": "spotify"}
+    r = http.get("https://api.spotify.com/v1/me/player/currently-playing",
+                 params={"additional_types": "episode"}, headers={"Authorization": f"Bearer {token}"})
+    if r.status_code == 401:  # token revoked early: retry once with a fresh one next time
+        access_token["value"] = ""
+        r.raise_for_status()
+    if r.status_code == 204 or not r.content:
+        return {"state": "idle", "source": "spotify"}
+    r.raise_for_status()
+    data = r.json()
+    if not (item := data.get("item")):  # e.g. an ad, or a local file without metadata
+        return {"state": "idle", "source": "spotify"}
+    if item["type"] == "episode":
+        artist, images = item["show"]["name"], item["images"] or item["show"]["images"]
+        album = item["show"]["name"]
+    else:
+        artist = ", ".join(a["name"] for a in item["artists"])
+        album, images = item["album"]["name"], item["album"]["images"]
+    cover = next((m.group(0) for i in images if (m := COVER_ID.search(i["url"]))), "")
+    return {
+        "state": "playing",
+        "source": "spotify",
+        "is_playing": data["is_playing"],
+        "title": item["name"],
+        "artist": artist,
+        "album": album,
+        "progress_ms": data.get("progress_ms") or 0,
+        "duration_ms": item["duration_ms"],
+        "cover_id": cover,
+    }
+
+
+@app.get("/now-playing")
+def now_playing(request: Request):
+    require_api_key(request)
+    if time.time() - cache["at"] > CACHE_SECONDS:
+        try:
+            body = read_playback()
+        except httpx.HTTPError:
+            raise HTTPException(502, "Spotify unreachable")
+        cache.update(at=time.time(), body=body)
+    body = dict(cache["body"])
+    if body.get("state") == "playing" and body["is_playing"]:  # account for the time spent in cache
+        body["progress_ms"] = min(body["progress_ms"] + int((time.time() - cache["at"]) * 1000), body["duration_ms"])
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+@lru_cache(maxsize=64)
+def resized_cover(cover_id: str) -> bytes:
+    r = http.get(f"https://i.scdn.co/image/{cover_id}")
+    r.raise_for_status()
+    img = Image.open(io.BytesIO(r.content)).convert("RGB")
+    img = img.resize((COVER_SIZE, COVER_SIZE), Image.Resampling.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=85, progressive=False, optimize=True)  # the ESP32 decoder needs baseline
+    return out.getvalue()
+
+
+@app.get("/cover/{cover_id}.jpg")
+def cover(cover_id: str, request: Request):
+    require_api_key(request)
+    if not COVER_ID.fullmatch(cover_id):
+        raise HTTPException(404)
+    try:
+        data = resized_cover(cover_id)
+    except httpx.HTTPError:
+        raise HTTPException(502, "Cover unavailable")
+    return Response(data, media_type="image/jpeg", headers={"Cache-Control": "private, max-age=31536000, immutable"})
+
+
+# ---------- admin: Spotify login ----------
+
+pending_states: dict[str, float] = {}  # OAuth state -> expiry
+
+
+@app.get("/login")
+def login(request: Request):
+    require_admin(request)
+    now = time.time()
+    for s in [s for s, exp in pending_states.items() if exp < now]:
+        del pending_states[s]
+    state = secrets.token_urlsafe(32)
+    pending_states[state] = now + 600
+    query = urlencode({"response_type": "code", "client_id": CLIENT_ID, "scope": SCOPES,
+                       "redirect_uri": REDIRECT_URI, "state": state})
+    return RedirectResponse(f"https://accounts.spotify.com/authorize?{query}")
+
+
+@app.get("/callback")
+def callback(request: Request, state: str = "", code: str = "", error: str = ""):
+    require_admin(request)
+    if pending_states.pop(state, 0) < time.time():
+        raise HTTPException(400, "Invalid or expired state, start again from /login")
+    if error or not code:
+        raise HTTPException(400, f"Spotify refused: {error or 'no code'}")
+    try:
+        save_tokens(spotify_token_request({"grant_type": "authorization_code", "code": code,
+                                           "redirect_uri": REDIRECT_URI}))
+    except (ReauthNeeded, httpx.HTTPError):
+        raise HTTPException(502, "Could not exchange the code with Spotify, start again from /login")
+    cache["at"] = 0
+    return HTMLResponse("<p>Spotify connected. You can close this page.</p>")
+
+
+@app.exception_handler(StarletteHTTPException)
+def http_error(request: Request, exc: StarletteHTTPException):
+    if exc.status_code == 405:  # wrong method on a known route: answer like any unknown route
+        exc = StarletteHTTPException(404)
+    return JSONResponse({"detail": exc.detail}, exc.status_code, headers=getattr(exc, "headers", None))

@@ -1,0 +1,109 @@
+# Serveur Now Playing
+
+Petit service FastAPI qui lit ce que tu écoutes sur Spotify et le sert à l'écran ESP32.
+
+| Route | Accès | Rôle |
+|---|---|---|
+| `GET /now-playing` | clé API (`Authorization: Bearer …`) | JSON du morceau en cours |
+| `GET /cover/<id>.jpg` | clé API | pochette 136×136 en JPEG baseline |
+| `GET /login`, `/callback` | mot de passe admin (navigateur) | connexion à ton compte Spotify |
+| tout le reste | — | 404 |
+
+Après 10 échecs d'authentification en 15 min, une IP est bloquée 15 min (réponse 429).
+L'IP vient de l'en-tête `CF-Connecting-IP` posé par Cloudflare.
+
+## 1. Créer l'app Spotify
+
+1. Va sur <https://developer.spotify.com/dashboard> et connecte-toi avec ton compte Spotify (Premium).
+2. **Create app** :
+   - *App name* : `Now Playing` (ce que tu veux), *App description* : ce que tu veux ;
+   - *Redirect URI* : `https://music.grdr.fr/callback` (exactement, sans `/` final), puis **Add** ;
+   - *Which API/SDKs* : coche **Web API** ;
+   - accepte les conditions, **Save**.
+3. Dans l'app, **Settings** : note le **Client ID**, clique **View client secret** et note le **Client secret**.
+4. Onglet **User Management** : si ton compte n'y est pas, ajoute-le (nom + e-mail de ton compte Spotify).
+   En mode développement, seuls les comptes listés ici peuvent utiliser l'app.
+
+## 2. Générer la clé API et le mot de passe admin
+
+Sur ton PC :
+
+```sh
+python3 -c "import secrets; print('API_KEY=' + secrets.token_urlsafe(48))"
+python3 -c "import secrets; print('ADMIN_PASSWORD=' + secrets.token_urlsafe(24))"
+```
+
+Range les deux valeurs dans ton gestionnaire de mots de passe. La clé API ira aussi dans le firmware
+(`firmware/include/secrets.h`), le mot de passe admin ne sert qu'à `/login`.
+Ne les mets jamais dans le dépôt Git.
+
+## 3. Déployer dans Dokploy
+
+Pousse d'abord ce dépôt sur ton hébergeur Git (celui que Dokploy connaît déjà).
+
+1. Dans ton projet Dokploy : **Create Service → Compose**.
+   - *Compose Type* : **Docker Compose** (pas *Stack* : le mode Stack ne sait pas construire l'image).
+2. Onglet **General** :
+   - *Provider* : ton hébergeur Git, le dépôt, la branche (`main`) ;
+   - *Compose Path* : `./server/docker-compose.yml` ;
+   - **Save**.
+3. Onglet **Environment** : colle, avec tes valeurs :
+
+   ```
+   SPOTIFY_CLIENT_ID=...
+   SPOTIFY_CLIENT_SECRET=...
+   API_KEY=...
+   ADMIN_PASSWORD=...
+   ```
+
+   Dokploy écrit ces lignes dans un fichier `.env` à côté du compose ; le compose les transmet au conteneur.
+   Si une variable manque, le déploiement s'arrête avec `set in Dokploy`.
+4. Onglet **Domains → Add Domain** :
+   - *Service* : `app` ;
+   - *Host* : `music.grdr.fr`, *Path* : `/` ;
+   - *Container Port* : `8000` ;
+   - *HTTPS* et *Certificate* : **les mêmes réglages que tes autres apps** derrière le tunnel Cloudflare
+     (en général HTTPS désactivé, Cloudflare s'occupe du certificat).
+5. **Deploy**, puis regarde l'onglet **Logs** : tu dois voir `Uvicorn running on http://0.0.0.0:8000`.
+
+Le compose n'ouvre aucun port sur le VPS : Traefik (Dokploy) joint le conteneur par le réseau `dokploy-network`.
+Le refresh token Spotify est gardé dans le volume `music-data`.
+
+## 4. Vérifier
+
+```sh
+curl -s https://music.grdr.fr/now-playing -H "Authorization: Bearer TA_CLE_API"
+# attendu : {"state":"reauth","source":"spotify"}  (pas encore connecté à Spotify)
+```
+
+Une mauvaise clé donne `401`. Évite d'en enchaîner plus de 9 : au 10e échec ton IP est bloquée 15 min.
+
+## 5. Connecter ton compte Spotify
+
+1. Ouvre <https://music.grdr.fr/login> dans ton navigateur.
+2. Le navigateur demande un identifiant et un mot de passe : identifiant au choix, mot de passe = `ADMIN_PASSWORD`.
+3. Spotify demande ton accord, accepte : la page affiche « Spotify connected ».
+4. Le `curl` de l'étape 4 renvoie maintenant `{"state":"idle",…}` ou le morceau en cours.
+
+À refaire si l'écran affiche **Spotify login needed** (le refresh token expire au bout d'environ 6 mois,
+ou si tu retires l'accès dans ton compte Spotify).
+
+## Migration vers un autre VPS
+
+Rien n'est propre à l'hôte : recrée l'app dans le nouveau Dokploy (étapes 3 à 5), avec les mêmes variables.
+Pas besoin de copier le volume, refais simplement `/login`.
+
+## En cas de souci
+
+- **L'écran affiche « Invalid API key »** : la clé de `firmware/include/secrets.h` ne correspond pas à `API_KEY`.
+- **403 ou page Cloudflare au lieu du JSON** : une règle Cloudflare (Bot Fight Mode, WAF) bloque l'ESP32.
+  Ajoute une exception pour `music.grdr.fr`.
+- **`/callback` répond « Invalid or expired state »** : recommence depuis `/login` (le lien est valable 10 min,
+  une seule fois).
+
+## Développement
+
+```sh
+python3 -m venv .venv && .venv/bin/pip install -r server/requirements.txt pytest
+cd server && ../.venv/bin/python -m pytest
+```

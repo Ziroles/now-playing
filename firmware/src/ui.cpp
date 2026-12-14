@@ -2,6 +2,7 @@
 // the scrolling title and the progress bar are redrawn from small sprites so nothing flickers.
 #include "ui.h"
 #include <TFT_eSPI.h>
+#include <TJpg_Decoder.h>
 #include "fonts.h"
 
 static constexpr uint16_t rgb(uint8_t r, uint8_t g, uint8_t b) {
@@ -252,7 +253,8 @@ static void drawPlayState() {
 static void drawTrack() {
   tft.fillScreen(BG);
   drawHeader(COL_X, COL_W);
-  drawPlaceholderCover();
+  if (cur.coverId.length()) tft.fillRect(M, COVER_Y, COVER, COVER, TRACK);  // the caller sends the JPEG next
+  else drawPlaceholderCover();
   titleText = uiSanitize(cur.title);
   titleW = titleSpr.textWidth(titleText);
   scrollStart = millis();
@@ -271,6 +273,11 @@ static void drawDots() {
 }
 
 // ---------- public API ----------
+
+static bool pushJpegBlock(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
+  tft.pushImage(x, y, w, h, bitmap);
+  return true;
+}
 
 void uiInit() {
   tft.init();
@@ -293,6 +300,7 @@ void uiInit() {
   barSpr.createSprite(COL_W, BAR_H);
   barSpr.setTextWrap(false, false);
   barSpr.loadFont(FONT_TEXT);
+  TJpgDec.setCallback(pushJpegBlock);
 }
 
 void uiSetSource(Source s) {
@@ -331,7 +339,14 @@ void uiShowStatus(Status status, const String &detail) {
   if (dots) drawDots();
 }
 
-void uiShowTrack(const Track &t) {
+void uiShowCover(const uint8_t *jpeg, size_t len) {
+  if (shown != Status::Playing) return;
+  tft.setSwapBytes(true);
+  TJpgDec.drawJpg(M, COVER_Y, jpeg, len);
+  tft.setSwapBytes(false);
+}
+
+bool uiShowTrack(const Track &t) {
   bool same = drawn && shown == Status::Playing && t.title == cur.title && t.artist == cur.artist &&
               t.album == cur.album && t.coverId == cur.coverId;
   bool playChanged = t.playing != cur.playing;
@@ -344,6 +359,7 @@ void uiShowTrack(const Track &t) {
     if (playChanged) drawPlayState();
     drawBar();  // position may have jumped
   }
+  return !same;
 }
 
 void uiLoop() {

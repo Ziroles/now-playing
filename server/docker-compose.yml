@@ -1,0 +1,29 @@
+# Deployed by Dokploy as a "Docker Compose" app (not "Stack": Stack cannot build images).
+# Secrets come from the Dokploy Environment tab; the domain is set in the Dokploy Domains tab.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      SPOTIFY_CLIENT_ID: ${SPOTIFY_CLIENT_ID:?set in Dokploy}
+      SPOTIFY_CLIENT_SECRET: ${SPOTIFY_CLIENT_SECRET:?set in Dokploy}
+      API_KEY: ${API_KEY:?set in Dokploy}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?set in Dokploy}
+      PUBLIC_URL: ${PUBLIC_URL:-https://music.grdr.fr}
+    volumes:
+      - music-data:/data
+    expose:
+      - "8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    networks:
+      - dokploy-network
+
+volumes:
+  music-data:
+
+networks:
+  dokploy-network:
+    external: true

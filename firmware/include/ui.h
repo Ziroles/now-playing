@@ -18,7 +18,10 @@ struct Track {
 void uiInit();                    // display + backlight, once at boot
 void uiSetSource(Source source);  // accent colour and header label
 void uiShowStatus(Status status, const String &detail = "");
-void uiShowTrack(const Track &track);  // cheap to call often: redraws only what changed
+// Cheap to call often: redraws only what changed. Returns true when the whole track screen was redrawn,
+// in which case a track with a coverId expects uiShowCover() next.
+bool uiShowTrack(const Track &track);
+void uiShowCover(const uint8_t *jpeg, size_t len);  // baseline JPEG, COVER x COVER pixels
 void uiLoop();                     // animations: title scroll, progress bar, waiting dots
 
 // UTF-8 text with every code point the fonts lack replaced (runs of them become one '?').
