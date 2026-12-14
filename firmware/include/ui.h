@@ -1,0 +1,25 @@
+#pragma once
+#include <Arduino.h>
+
+enum class Source : uint8_t { Spotify, Apple };
+
+// What the screen shows. Playing covers both "playing" and "paused" (see Track::playing).
+enum class Status : uint8_t { Playing, Idle, ConnectingWifi, WaitingPhone, ReauthNeeded, BadApiKey, NetworkError };
+
+struct Track {
+  String title, artist, album;  // album is not shown, it only seeds the placeholder colours
+  String coverId;          // empty = no artwork, show the placeholder
+  uint32_t progressMs = 0;  // position when the data was received
+  uint32_t durationMs = 0;
+  bool playing = false;
+  uint32_t receivedAt = 0;  // millis() when progressMs was read, for local interpolation
+};
+
+void uiInit();                    // display + backlight, once at boot
+void uiSetSource(Source source);  // accent colour and header label
+void uiShowStatus(Status status, const String &detail = "");
+void uiShowTrack(const Track &track);  // cheap to call often: redraws only what changed
+void uiLoop();                     // animations: title scroll, progress bar, waiting dots
+
+// UTF-8 text with every code point the fonts lack replaced (runs of them become one '?').
+String uiSanitize(const String &text);
