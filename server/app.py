@@ -3,6 +3,7 @@
 Routes:
   GET /now-playing        compact JSON for the display (Bearer API key)
   GET /cover/{id}.jpg     album art resized for the display, baseline JPEG (Bearer API key)
+  GET /cover-search       cover id for an artist and title, for Apple Music mode (Bearer API key)
   GET /login, /callback   Spotify OAuth, protected by the admin password (HTTP Basic)
 Anything else answers 404.
 """
@@ -252,6 +253,35 @@ def resized_cover(cover_id: str) -> bytes:
     out = io.BytesIO()
     img.save(out, "JPEG", quality=85, progressive=False, optimize=True)  # the ESP32 decoder needs baseline
     return out.getvalue()
+
+
+@lru_cache(maxsize=256)
+def search_cover(artist: str, title: str) -> str:
+    """Cover id of the best Spotify match, "" if none. Apple Music (AMS) sends no artwork, only text."""
+    headers = {"Authorization": f"Bearer {get_access_token()}"}
+    for query in (f'track:"{title}" artist:"{artist}"', f"{title} {artist}"):  # exact fields first, then loose
+        r = http.get("https://api.spotify.com/v1/search", params={"q": query, "type": "track", "limit": 1},
+                     headers=headers)
+        r.raise_for_status()
+        if items := r.json()["tracks"]["items"]:
+            return describe(items[0])["cover_id"]
+    return ""
+
+
+@app.get("/cover-search")
+def cover_search(request: Request, artist: str = "", title: str = ""):
+    require_api_key(request)
+    if not title or len(artist) > 200 or len(title) > 200:
+        raise HTTPException(404)
+    try:
+        cover_id = search_cover(artist.strip(), title.strip())
+    except ReauthNeeded:
+        cover_id = ""
+    except (httpx.HTTPError, KeyError, ValueError):
+        raise HTTPException(502, "Spotify search failed")
+    if cover_id:
+        threading.Thread(target=warm_cover, args=(cover_id,), daemon=True).start()
+    return JSONResponse({"cover_id": cover_id}, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/cover/{cover_id}.jpg")

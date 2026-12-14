@@ -38,6 +38,7 @@ def fresh():
     server.recent_failures.clear()
     server.resized_cover.cache_clear()
     server.queue_cache.update(key="", next=None)
+    server.search_cover.cache_clear()
     spotify.clear()
     return TestClient(server.app)
 
@@ -144,3 +145,22 @@ def test_login_flow_checks_password_and_state(fresh):
     assert fresh.get("/callback", params={"state": state, "code": "c"}, headers=ADMIN).status_code == 200
     assert server.TOKEN_FILE.exists()
     assert fresh.get("/callback", params={"state": state, "code": "c"}, headers=ADMIN).status_code == 400  # single use
+
+
+def test_cover_search(fresh):
+    assert fresh.get("/cover-search", params={"artist": "Kino", "title": "Gruppa krovi"}).status_code == 401
+    assert fresh.get("/cover-search", params={"artist": "Kino", "title": "x"}, headers=KEY).json() == {"cover_id": ""}  # not connected
+    connect()
+    queries = []
+
+    def search(request):
+        queries.append(request.url.params["q"])
+        items = [] if len(queries) == 1 else [{"type": "track", "name": "Группа крови", "duration_ms": 1, "artists": [],
+                                               "album": {"name": "a", "images": [{"url": f"https://i.scdn.co/image/{COVER}"}]}}]
+        return httpx.Response(200, json={"tracks": {"items": items}})
+
+    server.http = httpx.Client(transport=httpx.MockTransport(
+        lambda req: search(req) if req.url.path == "/v1/search" else fake_spotify(req)))
+    r = fresh.get("/cover-search", params={"artist": "Кино", "title": "Группа крови"}, headers=KEY)
+    assert r.json() == {"cover_id": COVER}
+    assert queries == ['track:"Группа крови" artist:"Кино"', "Группа крови Кино"]  # exact first, then loose
