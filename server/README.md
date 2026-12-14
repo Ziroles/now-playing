@@ -88,6 +88,19 @@ Une mauvaise clé donne `401`. Évite d'en enchaîner plus de 9 : au 10e échec 
 À refaire si l'écran affiche **Spotify login needed** (le refresh token expire au bout d'environ 6 mois,
 ou si tu retires l'accès dans ton compte Spotify).
 
+## Sécurité : Traefik ne doit être joignable que par le tunnel
+
+Le blocage anti-force-brute se fie à l'en-tête `CF-Connecting-IP`, que Cloudflare remplit avec la vraie IP.
+Si les ports 80/443 de Traefik sont aussi ouverts sur l'IP publique du VPS, quelqu'un peut contourner Cloudflare
+et inventer cet en-tête. Vérifie depuis un autre réseau (4G par exemple) :
+
+```sh
+curl -m 5 -H "Host: music.grdr.fr" http://IP_PUBLIQUE_DU_VPS/now-playing
+```
+
+Un délai dépassé (timeout) est le bon résultat. Une réponse `401` veut dire que Traefik est exposé :
+ferme les ports 80/443 dans le pare-feu du VPS (ou d'OVH), le tunnel n'en a pas besoin.
+
 ## Migration vers un autre VPS
 
 Rien n'est propre à l'hôte : recrée l'app dans le nouveau Dokploy (étapes 3 à 5), avec les mêmes variables.

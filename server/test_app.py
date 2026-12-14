@@ -58,6 +58,12 @@ def test_api_key_required_and_brute_force_blocked(fresh):
     assert fresh.get("/now-playing", headers={"CF-Connecting-IP": "5.6.7.8", **KEY}).status_code == 200
 
 
+def test_failure_tables_stay_bounded(fresh):
+    for i in range(server.MAX_TRACKED_IPS * 2):  # forged CF-Connecting-IP values
+        fresh.get("/now-playing", headers={"CF-Connecting-IP": f"10.0.{i // 256}.{i % 256}"})
+    assert len(server.failures) <= server.MAX_TRACKED_IPS
+
+
 def test_reauth_when_never_connected(fresh):
     r = fresh.get("/now-playing", headers=KEY)
     assert r.json() == {"state": "reauth", "source": "spotify"}

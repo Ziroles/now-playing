@@ -48,14 +48,25 @@ http = httpx.Client(timeout=10)
 
 # ---------- brute-force protection ----------
 
-# shortcut: in memory, reset on restart and never pruned; move to a TTL store if many IPs ever show up.
+# In memory: reset on restart. Bounded, because forged IPs could otherwise fill it (see client_ip).
 failures: dict[str, list[float]] = {}  # client IP -> times of recent auth failures
 blocked_until: dict[str, float] = {}
+MAX_TRACKED_IPS = 1000
 
 
 def client_ip(request: Request) -> str:
-    # Every request arrives through the Cloudflare tunnel, which sets the real client IP here.
+    # Cloudflare overwrites this header with the real client IP. It can only be forged if Traefik is also
+    # reachable without the tunnel (README: "Sécurité"); the long random secrets still hold in that case.
     return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
+
+
+def prune(now: float) -> None:
+    for ip in [ip for ip, times in failures.items() if now - times[-1] > FAILURE_WINDOW]:
+        del failures[ip]
+    for ip in [ip for ip, until in blocked_until.items() if until < now]:
+        del blocked_until[ip]
+    if len(failures) > MAX_TRACKED_IPS:  # still flooded with fresh IPs: forget them rather than run out of memory
+        failures.clear()
 
 
 def check_not_blocked(ip: str) -> None:
@@ -65,6 +76,8 @@ def check_not_blocked(ip: str) -> None:
 
 def record_failure(ip: str) -> None:
     now = time.time()
+    if len(failures) >= MAX_TRACKED_IPS or len(blocked_until) >= MAX_TRACKED_IPS:
+        prune(now)
     recent = [t for t in failures.get(ip, []) if now - t < FAILURE_WINDOW] + [now]
     failures[ip] = recent
     if len(recent) >= MAX_FAILURES:
