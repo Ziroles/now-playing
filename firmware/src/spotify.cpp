@@ -52,6 +52,7 @@ static bool downloadCover(const String &id) {
 
 static void poll() {
   int code = get("/now-playing");
+  Serial.printf("now-playing: %d, free heap %u\n", code, ESP.getFreeHeap());
   if (code != 200) { http.end(); fail(code); return; }
   String body = http.getString();
   http.end();
@@ -72,6 +73,7 @@ static void poll() {
   t.receivedAt = millis();
   if (!uiShowTrack(t) || t.coverId.isEmpty()) return;
   if (t.coverId == coverId || downloadCover(t.coverId)) uiShowCover(coverJpeg, coverLen);
+  else Serial.println("cover download failed");
 }
 
 void spotifyBegin() {
