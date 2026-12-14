@@ -24,5 +24,12 @@ bool uiShowTrack(const Track &track);
 void uiShowCover(const uint8_t *jpeg, size_t len);  // baseline JPEG, COVER x COVER pixels
 void uiLoop();                     // animations: title scroll, progress bar, waiting dots
 
+// Settings page. Buttons hit-tested by uiSettingsAction(); the caller acts and saves.
+enum class SettingsAction : uint8_t { None, Spotify, Apple, Dimmer, Brighter, Done };
+void uiShowSettings(Source active);
+SettingsAction uiSettingsAction(int x, int y);
+void uiSetBrightness(int percent);  // 10..100, applied at once (and redrawn if the settings page is shown)
+void uiInvalidate();                // leaving the settings page: the next show call redraws everything
+
 // UTF-8 text with every code point the fonts lack replaced (runs of them become one '?').
 String uiSanitize(const String &text);

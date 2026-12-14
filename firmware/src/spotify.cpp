@@ -3,6 +3,7 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <esp_bt.h>
 #include "secrets.h"
 #include "ui.h"
 
@@ -16,9 +17,19 @@ static WiFiClientSecure tls;
 static HTTPClient http;
 static uint32_t lastPoll;
 static int errors;
-static String coverId;      // cover currently held in coverJpeg
-static uint8_t *coverJpeg;  // last downloaded cover, redrawn whenever the track screen is redrawn
-static size_t coverLen;
+static constexpr uint32_t PREFETCH_MS = 20000;  // download the next cover this close to the end of a track
+static constexpr uint32_t CONFIRM_MS = 1000;    // after switching on our own, ask the server this soon
+static constexpr uint32_t STALE_MS = 5000;      // ...and ignore it still reporting the old track meanwhile
+
+struct Cover {
+  String id;
+  uint8_t *jpeg = nullptr;
+  size_t len = 0;
+};
+static Cover covers[2];        // the cover on screen and the next track's, prefetched
+static Track current, upcoming;  // last track shown; what the server says plays next
+static String switchedFrom;    // title we left when switching to `upcoming` at the predicted end
+static uint32_t switchedAt;
 
 static int get(const String &path) {
   http.begin(tls, String(SERVER_URL) + path);
@@ -35,19 +46,51 @@ static void fail(int code) {
   else uiShowStatus(Status::NetworkError, "Server error " + String(code));
 }
 
-static bool downloadCover(const String &id) {
+static uint32_t remainingMs(const Track &t) {
+  uint32_t pos = t.progressMs + (t.playing ? millis() - t.receivedAt : 0);
+  return pos >= t.durationMs ? 0 : t.durationMs - pos;
+}
+
+// The cover with this id, downloaded if needed into the slot that does not hold `keep`.
+static Cover *cover(const String &id, const String &keep) {
+  for (Cover &c : covers)
+    if (c.id == id) return &c;
+  Cover &slot = covers[0].id == keep ? covers[1] : covers[0];
   int code = get("/cover/" + id + ".jpg");
   int len = http.getSize();
-  if (code != 200 || len <= 0 || len > 60000) { http.end(); return false; }
+  if (code != 200 || len <= 0 || len > 60000) {
+    http.end();
+    Serial.printf("cover download failed: %d\n", code);
+    return nullptr;
+  }
   uint8_t *buf = (uint8_t *)malloc(len);
   bool ok = buf && http.getStream().readBytes(buf, len) == (size_t)len;
   http.end();
-  if (!ok) { free(buf); return false; }
-  free(coverJpeg);
-  coverJpeg = buf;
-  coverLen = len;
-  coverId = id;
-  return true;
+  if (!ok) { free(buf); return nullptr; }
+  free(slot.jpeg);
+  slot.id = id;
+  slot.jpeg = buf;
+  slot.len = len;
+  return &slot;
+}
+
+static void show(const Track &t) {
+  current = t;
+  if (!uiShowTrack(t) || t.coverId.isEmpty()) return;
+  if (Cover *c = cover(t.coverId, upcoming.coverId)) uiShowCover(c->jpeg, c->len);
+}
+
+static Track readTrack(JsonVariantConst j) {
+  Track t;
+  t.title = j["title"] | "";
+  t.artist = j["artist"] | "";
+  t.album = j["album"] | "";
+  t.coverId = j["cover_id"] | "";
+  t.playing = j["is_playing"] | false;
+  t.progressMs = j["progress_ms"] | 0;
+  t.durationMs = j["duration_ms"] | 0;
+  t.receivedAt = millis();
+  return t;
 }
 
 static void poll() {
@@ -62,21 +105,16 @@ static void poll() {
   String state = doc["state"] | "";
   if (state == "reauth") { uiShowStatus(Status::ReauthNeeded); return; }
   if (state != "playing") { uiShowStatus(Status::Idle); return; }
-  Track t;
-  t.title = doc["title"] | "";
-  t.artist = doc["artist"] | "";
-  t.album = doc["album"] | "";
-  t.coverId = doc["cover_id"] | "";
-  t.playing = doc["is_playing"] | false;
-  t.progressMs = doc["progress_ms"] | 0;
-  t.durationMs = doc["duration_ms"] | 0;
-  t.receivedAt = millis();
-  if (!uiShowTrack(t) || t.coverId.isEmpty()) return;
-  if (t.coverId == coverId || downloadCover(t.coverId)) uiShowCover(coverJpeg, coverLen);
-  else Serial.println("cover download failed");
+  Track t = readTrack(doc.as<JsonVariantConst>());
+  if (switchedAt && millis() - switchedAt < STALE_MS && t.title == switchedFrom) return;  // Spotify lagging behind us
+  switchedAt = 0;
+  upcoming = doc["next"].isNull() ? Track() : readTrack(doc["next"]);
+  show(t);
+  if (upcoming.coverId.length() && remainingMs(t) < PREFETCH_MS) cover(upcoming.coverId, t.coverId);
 }
 
 void spotifyBegin() {
+  esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);  // ~70 KB the BLE code reserves; this mode never uses BLE
   uiSetSource(Source::Spotify);
   uiShowStatus(Status::ConnectingWifi);
   WiFi.mode(WIFI_STA);
@@ -92,7 +130,20 @@ void spotifyLoop() {
     lastPoll = 0;
     return;
   }
+  // The track should have ended: show the next one now (its cover is prefetched), then confirm with the server.
+  if (current.playing && current.durationMs && !switchedAt && upcoming.title.length() && remainingMs(current) == 0) {
+    switchedFrom = current.title;
+    switchedAt = millis();
+    Track t = upcoming;
+    t.playing = true;
+    t.receivedAt = millis();
+    show(t);
+    lastPoll = millis() - POLL_MS + CONFIRM_MS;
+    return;
+  }
   if (lastPoll && millis() - lastPoll < POLL_MS) return;
   lastPoll = millis();
   poll();
 }
+
+void spotifyRefresh() { lastPoll = 0; }

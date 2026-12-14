@@ -37,6 +37,7 @@ def fresh():
     server.blocked_until.clear()
     server.recent_failures.clear()
     server.resized_cover.cache_clear()
+    server.queue_cache.update(key="", next=None)
     spotify.clear()
     return TestClient(server.app)
 
@@ -98,6 +99,20 @@ def test_playing_track(fresh):
     assert body["title"] == "Formidable" and body["artist"] == "Stromae, Guest" and body["cover_id"] == COVER
     assert body["state"] == "playing" and body["is_playing"] and 1000 <= body["progress_ms"] < 2000
     assert json.loads(server.TOKEN_FILE.read_text())["refresh_token"] == "rt2"  # rotated token saved
+    assert body["next"] is None  # no queue endpoint mocked: best effort, no error
+
+
+def test_next_track_from_queue(fresh):
+    connect()
+    track = {"type": "track", "id": "t1", "name": "Formidable", "duration_ms": 214000, "artists": [{"name": "Stromae"}],
+             "album": {"name": "Racine carrée", "images": []}}
+    spotify["/v1/me/player/currently-playing"] = httpx.Response(200, json={"is_playing": True, "progress_ms": 1000, "item": track})
+    spotify["/v1/me/player/queue"] = httpx.Response(200, json={"queue": [
+        {**track, "id": "t2", "name": "Papaoutai", "album": {"name": "Racine carrée",
+                                                            "images": [{"url": f"https://i.scdn.co/image/{COVER}"}]}}]})
+    spotify[f"/image/{COVER}"] = httpx.Response(404)  # cover warming fails quietly
+    nxt = fresh.get("/now-playing", headers=KEY).json()["next"]
+    assert nxt == {"title": "Papaoutai", "artist": "Stromae", "album": "Racine carrée", "duration_ms": 214000, "cover_id": COVER}
 
 
 def test_idle(fresh):

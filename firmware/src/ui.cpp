@@ -272,6 +272,83 @@ static void drawDots() {
   dotStep++;
 }
 
+// ---------- settings page ----------
+
+struct Box {
+  int x, y, w, h;
+  bool hit(int px, int py) const { return px >= x && px < x + w && py >= y && py < y + h; }
+};
+// Kept away from the screen edges, where this resistive panel is imprecise.
+static constexpr Box BTN_SPOTIFY{20, 62, 134, 44}, BTN_APPLE{166, 62, 134, 44}, BTN_MINUS{20, 136, 48, 40},
+                     BTN_PLUS{252, 136, 48, 40}, BTN_DONE{100, 188, 120, 38};
+static constexpr int LEVEL_X = 84, LEVEL_W = 152, LEVEL_Y = BTN_MINUS.y + BTN_MINUS.h / 2;
+static bool settingsShown = false;
+static int brightness = 100;
+
+static void drawButton(const Box &b, const char *label, bool filled, uint16_t colour) {
+  tft.fillRoundRect(b.x, b.y, b.w, b.h, 8, filled ? colour : BG);
+  if (!filled) tft.drawRoundRect(b.x, b.y, b.w, b.h, 8, DIM);
+  tft.setTextColor(filled ? BG : TEXT, filled ? colour : BG);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString(label, b.x + b.w / 2, b.y + b.h / 2);
+}
+
+static void drawBrightness() {
+  int fill = LEVEL_W * brightness / 100;
+  tft.fillRect(LEVEL_X - 8, BTN_MINUS.y, LEVEL_W + 16, BTN_MINUS.h, BG);
+  tft.fillRoundRect(LEVEL_X, LEVEL_Y - 3, LEVEL_W, 6, 3, TRACK);
+  tft.fillRoundRect(LEVEL_X, LEVEL_Y - 3, fill, 6, 3, accent);
+  tft.fillSmoothCircle(LEVEL_X + fill, LEVEL_Y, 7, TEXT, BG);
+  tft.loadFont(FONT_TEXT);
+  tft.setTextColor(SUB, BG);
+  tft.setTextDatum(TR_DATUM);
+  tft.fillRect(240, 112, 60, 20, BG);
+  tft.drawString(String(brightness) + "%", 300, 114);
+}
+
+void uiShowSettings(Source active) {
+  settingsShown = true;
+  drawn = false;
+  tft.fillScreen(BG);
+  tft.fillCircle(M + 3, HEADER_Y, 3, accent);
+  tft.loadFont(FONT_TEXT);
+  tft.setTextColor(accent, BG);
+  tft.setTextDatum(ML_DATUM);
+  tft.drawString("SETTINGS", M + 12, HEADER_Y);
+  tft.drawFastHLine(M, LINE_Y, W - 2 * M, DIM);
+  tft.setTextColor(SUB, BG);
+  tft.setTextDatum(TL_DATUM);
+  tft.drawString("SOURCE", 20, 40);
+  tft.drawString("BRIGHTNESS", 20, 114);
+  drawButton(BTN_SPOTIFY, "SPOTIFY", active == Source::Spotify, ACCENT_SPOTIFY);
+  drawButton(BTN_APPLE, "APPLE MUSIC", active == Source::Apple, ACCENT_APPLE);
+  drawButton(BTN_DONE, "DONE", true, TEXT);
+  tft.loadFont(FONT_TITLE);
+  drawButton(BTN_MINUS, "-", false, accent);
+  drawButton(BTN_PLUS, "+", false, accent);
+  drawBrightness();
+}
+
+SettingsAction uiSettingsAction(int x, int y) {
+  if (BTN_SPOTIFY.hit(x, y)) return SettingsAction::Spotify;
+  if (BTN_APPLE.hit(x, y)) return SettingsAction::Apple;
+  if (BTN_MINUS.hit(x, y)) return SettingsAction::Dimmer;
+  if (BTN_PLUS.hit(x, y)) return SettingsAction::Brighter;
+  if (BTN_DONE.hit(x, y)) return SettingsAction::Done;
+  return SettingsAction::None;
+}
+
+void uiSetBrightness(int percent) {
+  brightness = constrain(percent, 10, 100);
+  ledcWrite(0, brightness * 255 / 100);
+  if (settingsShown) drawBrightness();
+}
+
+void uiInvalidate() {
+  settingsShown = false;
+  drawn = false;
+}
+
 // ---------- public API ----------
 
 static bool pushJpegBlock(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
@@ -293,7 +370,7 @@ void uiInit() {
   tft.fillScreen(BG);
   ledcSetup(0, 5000, 8);
   ledcAttachPin(TFT_BL, 0);
-  ledcWrite(0, 255);
+  ledcWrite(0, brightness * 255 / 100);
   titleSpr.createSprite(COL_W, TITLE_H);
   titleSpr.setTextWrap(false, false);
   titleSpr.loadFont(FONT_TITLE);

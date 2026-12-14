@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import threading
 import time
 from collections import OrderedDict, deque
 from functools import lru_cache
@@ -37,6 +38,7 @@ SCOPES = "user-read-currently-playing user-read-playback-state"
 TOKEN_FILE = DATA_DIR / "spotify_token.json"
 COVER_SIZE = 136  # pixels, matches COVER in firmware/src/ui.cpp
 CACHE_SECONDS = 2.5
+NEXT_REFRESH_MS = 20000  # re-read the queue this close to the end, in case it changed
 MAX_FAILURES, FAILURE_WINDOW, BLOCK_SECONDS = 10, 15 * 60, 15 * 60  # per client IP
 GLOBAL_MAX_FAILURES = 100  # all IPs together, per FAILURE_WINDOW
 COVER_ID = re.compile(r"[0-9a-f]{40}")  # Spotify image ids, as in https://i.scdn.co/image/<id>
@@ -161,6 +163,44 @@ def get_access_token() -> str:
 # ---------- display API ----------
 
 cache = {"at": 0.0, "body": {}}
+queue_cache = {"key": "", "next": None}
+
+
+def describe(item: dict) -> dict:
+    """Title, artist, album, duration and cover id of a track or podcast episode."""
+    if item["type"] == "episode":
+        artist = album = item["show"]["name"]
+        images = item["images"] or item["show"]["images"]
+    else:
+        artist = ", ".join(a["name"] for a in item["artists"])
+        album, images = item["album"]["name"], item["album"]["images"]
+    cover = next((m.group(0) for i in images if (m := COVER_ID.search(i["url"]))), "")
+    return {"title": item["name"], "artist": artist, "album": album, "duration_ms": item["duration_ms"], "cover_id": cover}
+
+
+def warm_cover(cover_id: str) -> None:
+    try:
+        resized_cover(cover_id)
+    except Exception:  # best effort: the display downloads it later anyway
+        pass
+
+
+def next_track(token: str, current: dict) -> dict | None:
+    """What plays next, so the display can prefetch its cover and switch at once. Best effort."""
+    near_end = current["progress_ms"] > current["duration_ms"] - NEXT_REFRESH_MS
+    key = f'{current["id"]}:{near_end}'  # at most two queue reads per track
+    if queue_cache["key"] != key:
+        nxt = None
+        try:
+            r = http.get("https://api.spotify.com/v1/me/player/queue", headers={"Authorization": f"Bearer {token}"})
+            if r.status_code == 200 and (queue := r.json().get("queue")):
+                nxt = describe(queue[0])
+                if nxt["cover_id"]:
+                    threading.Thread(target=warm_cover, args=(nxt["cover_id"],), daemon=True).start()
+        except (httpx.HTTPError, KeyError, ValueError):
+            pass
+        queue_cache.update(key=key, next=nxt)
+    return queue_cache["next"]
 
 
 def read_playback() -> dict:
@@ -179,30 +219,19 @@ def read_playback() -> dict:
     data = r.json()
     if not (item := data.get("item")):  # e.g. an ad, or a local file without metadata
         return {"state": "idle", "source": "spotify"}
-    if item["type"] == "episode":
-        artist, images = item["show"]["name"], item["images"] or item["show"]["images"]
-        album = item["show"]["name"]
-    else:
-        artist = ", ".join(a["name"] for a in item["artists"])
-        album, images = item["album"]["name"], item["album"]["images"]
-    cover = next((m.group(0) for i in images if (m := COVER_ID.search(i["url"]))), "")
-    return {
-        "state": "playing",
-        "source": "spotify",
-        "is_playing": data["is_playing"],
-        "title": item["name"],
-        "artist": artist,
-        "album": album,
-        "progress_ms": data.get("progress_ms") or 0,
-        "duration_ms": item["duration_ms"],
-        "cover_id": cover,
-    }
+    body = {"state": "playing", "source": "spotify", "is_playing": data["is_playing"],
+            "progress_ms": data.get("progress_ms") or 0, **describe(item)}
+    body["next"] = next_track(token, {**body, "id": item.get("id") or item["name"]})
+    return body
 
 
 @app.get("/now-playing")
 def now_playing(request: Request):
     require_api_key(request)
-    if time.time() - cache["at"] > CACHE_SECONDS:
+    cached, age_ms = cache["body"], (time.time() - cache["at"]) * 1000
+    ended = cached.get("state") == "playing" and cached["is_playing"] and \
+        cached["progress_ms"] + age_ms >= cached["duration_ms"]  # the display is waiting for the next track
+    if age_ms > CACHE_SECONDS * 1000 or ended:
         try:
             body = read_playback()
         except httpx.HTTPError:
