@@ -63,7 +63,9 @@ def test_forged_ips_hit_the_global_limit(fresh):
     for i in range(server.GLOBAL_MAX_FAILURES * 3):  # a new forged CF-Connecting-IP value every time
         fresh.get("/now-playing", headers={"CF-Connecting-IP": f"10.0.{i // 256}.{i % 256}"})
     assert len(server.failures) + len(server.blocked_until) <= server.GLOBAL_MAX_FAILURES
-    assert fresh.get("/now-playing", headers={"CF-Connecting-IP": "9.9.9.9", **KEY}).status_code == 429  # fails closed
+    other = {"CF-Connecting-IP": "9.9.9.9"}
+    assert fresh.get("/now-playing", headers={**other, "Authorization": "Bearer nope"}).status_code == 429
+    assert fresh.get("/now-playing", headers={**other, **KEY}).status_code == 200  # the display is never locked out
 
 
 def test_tracked_ip_tables_are_capped(fresh):

@@ -51,8 +51,9 @@ http = httpx.Client(timeout=10)
 # ---------- brute-force protection ----------
 
 # In memory, reset on restart. Per-IP tables are size-capped LRUs: forged IPs (see client_ip) cannot exhaust memory.
-# They also make per-IP limits useless, so a global limit fails closed: past GLOBAL_MAX_FAILURES failures in the
-# window, every authenticated route answers 429 until it passes (the display too, a fair price during an attack).
+# They also make per-IP limits useless, so a global limit applies too: past GLOBAL_MAX_FAILURES failures in the
+# window, wrong credentials get 429 without being checked further. Valid ones still pass, so nobody can lock the
+# display out; the 200/429 difference this reveals is harmless against 48-character random secrets.
 MAX_TRACKED_IPS = 1000
 failures: OrderedDict[str, list[float]] = OrderedDict()  # client IP -> times of recent auth failures
 blocked_until: OrderedDict[str, float] = OrderedDict()
@@ -72,12 +73,15 @@ def remember(table: OrderedDict, ip: str, value) -> None:
         table.popitem(last=False)
 
 
-def check_not_blocked(ip: str) -> None:
+def check_attempt(ip: str, valid: bool) -> None:
+    """Raises 429 if this attempt is refused by the limits; otherwise records it when the credentials are wrong."""
     now = time.time()
     while recent_failures and now - recent_failures[0] > FAILURE_WINDOW:
         recent_failures.popleft()
-    if blocked_until.get(ip, 0) > now or len(recent_failures) >= GLOBAL_MAX_FAILURES:
+    if blocked_until.get(ip, 0) > now or (not valid and len(recent_failures) >= GLOBAL_MAX_FAILURES):
         raise HTTPException(429, "Too many failed attempts, try again later")
+    if not valid:
+        record_failure(ip)
 
 
 def record_failure(ip: str) -> None:
@@ -96,25 +100,23 @@ def same(a: str, b: str) -> bool:
 
 
 def require_api_key(request: Request) -> None:
-    ip = client_ip(request)
-    check_not_blocked(ip)
     scheme, _, key = request.headers.get("authorization", "").partition(" ")
-    if scheme.lower() != "bearer" or not same(key, API_KEY):
-        record_failure(ip)
+    valid = scheme.lower() == "bearer" and same(key, API_KEY)
+    check_attempt(client_ip(request), valid)
+    if not valid:
         raise HTTPException(401, "Invalid API key")
 
 
 def require_admin(request: Request) -> None:
-    ip = client_ip(request)
-    check_not_blocked(ip)
     scheme, _, encoded = request.headers.get("authorization", "").partition(" ")
     try:
         _, _, password = base64.b64decode(encoded).decode().partition(":")
     except ValueError:
         password = ""
-    if scheme.lower() != "basic" or not same(password, ADMIN_PASSWORD):
-        if scheme:  # a browser's first request carries no credentials: not a failure yet
-            record_failure(ip)
+    valid = scheme.lower() == "basic" and same(password, ADMIN_PASSWORD)
+    if scheme:  # a browser's first request carries no credentials: not an attempt yet
+        check_attempt(client_ip(request), valid)
+    if not valid:
         raise HTTPException(401, "Admin password required", {"WWW-Authenticate": 'Basic realm="now-playing"'})
 
 

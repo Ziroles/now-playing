@@ -11,7 +11,7 @@ Petit service FastAPI qui lit ce que tu écoutes sur Spotify et le sert à l'éc
 
 Après 10 échecs d'authentification en 15 min, une IP est bloquée 15 min (réponse 429).
 L'IP vient de l'en-tête `CF-Connecting-IP` posé par Cloudflare. Au-delà de 100 échecs en 15 min toutes IP
-confondues (attaque), toutes les routes authentifiées répondent 429, écran compris, le temps que ça passe.
+confondues (attaque), tout essai faux reçoit 429 le temps que ça passe ; la bonne clé, elle, passe toujours.
 
 ## 1. Créer l'app Spotify
 
