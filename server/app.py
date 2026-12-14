@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import time
+from collections import OrderedDict, deque
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlencode
@@ -36,7 +37,8 @@ SCOPES = "user-read-currently-playing user-read-playback-state"
 TOKEN_FILE = DATA_DIR / "spotify_token.json"
 COVER_SIZE = 136  # pixels, matches COVER in firmware/src/ui.cpp
 CACHE_SECONDS = 2.5
-MAX_FAILURES, FAILURE_WINDOW, BLOCK_SECONDS = 10, 15 * 60, 15 * 60
+MAX_FAILURES, FAILURE_WINDOW, BLOCK_SECONDS = 10, 15 * 60, 15 * 60  # per client IP
+GLOBAL_MAX_FAILURES = 100  # all IPs together, per FAILURE_WINDOW
 COVER_ID = re.compile(r"[0-9a-f]{40}")  # Spotify image ids, as in https://i.scdn.co/image/<id>
 
 assert len(API_KEY) >= 32, "API_KEY must be long and random (see README)"
@@ -48,41 +50,45 @@ http = httpx.Client(timeout=10)
 
 # ---------- brute-force protection ----------
 
-# In memory: reset on restart. Bounded, because forged IPs could otherwise fill it (see client_ip).
-failures: dict[str, list[float]] = {}  # client IP -> times of recent auth failures
-blocked_until: dict[str, float] = {}
+# In memory, reset on restart. Per-IP tables are size-capped LRUs: forged IPs (see client_ip) cannot exhaust memory.
+# They also make per-IP limits useless, so a global limit fails closed: past GLOBAL_MAX_FAILURES failures in the
+# window, every authenticated route answers 429 until it passes (the display too, a fair price during an attack).
 MAX_TRACKED_IPS = 1000
+failures: OrderedDict[str, list[float]] = OrderedDict()  # client IP -> times of recent auth failures
+blocked_until: OrderedDict[str, float] = OrderedDict()
+recent_failures: deque[float] = deque()  # every IP
 
 
 def client_ip(request: Request) -> str:
     # Cloudflare overwrites this header with the real client IP. It can only be forged if Traefik is also
-    # reachable without the tunnel (README: "Sécurité"); the long random secrets still hold in that case.
+    # reachable without the tunnel (README: "Sécurité"); the global limit below still holds in that case.
     return request.headers.get("cf-connecting-ip") or (request.client.host if request.client else "?")
 
 
-def prune(now: float) -> None:
-    for ip in [ip for ip, times in failures.items() if now - times[-1] > FAILURE_WINDOW]:
-        del failures[ip]
-    for ip in [ip for ip, until in blocked_until.items() if until < now]:
-        del blocked_until[ip]
-    if len(failures) > MAX_TRACKED_IPS:  # still flooded with fresh IPs: forget them rather than run out of memory
-        failures.clear()
+def remember(table: OrderedDict, ip: str, value) -> None:
+    table[ip] = value
+    table.move_to_end(ip)
+    if len(table) > MAX_TRACKED_IPS:
+        table.popitem(last=False)
 
 
 def check_not_blocked(ip: str) -> None:
-    if blocked_until.get(ip, 0) > time.time():
+    now = time.time()
+    while recent_failures and now - recent_failures[0] > FAILURE_WINDOW:
+        recent_failures.popleft()
+    if blocked_until.get(ip, 0) > now or len(recent_failures) >= GLOBAL_MAX_FAILURES:
         raise HTTPException(429, "Too many failed attempts, try again later")
 
 
 def record_failure(ip: str) -> None:
     now = time.time()
-    if len(failures) >= MAX_TRACKED_IPS or len(blocked_until) >= MAX_TRACKED_IPS:
-        prune(now)
+    recent_failures.append(now)
     recent = [t for t in failures.get(ip, []) if now - t < FAILURE_WINDOW] + [now]
-    failures[ip] = recent
     if len(recent) >= MAX_FAILURES:
-        blocked_until[ip] = now + BLOCK_SECONDS
-        failures.pop(ip)
+        failures.pop(ip, None)
+        remember(blocked_until, ip, now + BLOCK_SECONDS)
+    else:
+        remember(failures, ip, recent)
 
 
 def same(a: str, b: str) -> bool:

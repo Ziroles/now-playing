@@ -35,6 +35,7 @@ def fresh():
     server.cache.update(at=0, body={})
     server.failures.clear()
     server.blocked_until.clear()
+    server.recent_failures.clear()
     server.resized_cover.cache_clear()
     spotify.clear()
     return TestClient(server.app)
@@ -58,10 +59,17 @@ def test_api_key_required_and_brute_force_blocked(fresh):
     assert fresh.get("/now-playing", headers={"CF-Connecting-IP": "5.6.7.8", **KEY}).status_code == 200
 
 
-def test_failure_tables_stay_bounded(fresh):
-    for i in range(server.MAX_TRACKED_IPS * 2):  # forged CF-Connecting-IP values
+def test_forged_ips_hit_the_global_limit(fresh):
+    for i in range(server.GLOBAL_MAX_FAILURES * 3):  # a new forged CF-Connecting-IP value every time
         fresh.get("/now-playing", headers={"CF-Connecting-IP": f"10.0.{i // 256}.{i % 256}"})
-    assert len(server.failures) <= server.MAX_TRACKED_IPS
+    assert len(server.failures) + len(server.blocked_until) <= server.GLOBAL_MAX_FAILURES
+    assert fresh.get("/now-playing", headers={"CF-Connecting-IP": "9.9.9.9", **KEY}).status_code == 429  # fails closed
+
+
+def test_tracked_ip_tables_are_capped(fresh):
+    for i in range(server.MAX_TRACKED_IPS + 50):
+        server.record_failure(f"ip{i}")
+    assert len(server.failures) == server.MAX_TRACKED_IPS
 
 
 def test_reauth_when_never_connected(fresh):
